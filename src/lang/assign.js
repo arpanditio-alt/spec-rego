@@ -1,17 +1,30 @@
-// L012-assign: `:=` in bodies and queries: local declaration, destructuring, shadowing in nested bodies. Its row is
-// in DESIGN.md "Leaves". The seed's stub: everything it registers and exports throws this leaf's not-implemented
-// RegoError; the leaf's pull request replaces it whole. It registers nothing: a compile stage is registered by its
-// leaf's implementation, never by a stub, so the seed compiles without it (DESIGN.md "Compile stages").
+// L012-assign: `:=` in bodies and queries: local declaration, shadowing in nested bodies
+// (a composite left side is L013-unify's). The `assign` special matches the right side's
+// values against the left side; the `locals` stage (assign/locals.js) renames shadowed
+// declarations apart before evaluation, and its beforeModules hook (assign/prepass.js)
+// renames the self-referencing shadowing assigns the modules stage would otherwise misread.
 
-import { notImplemented } from '../core/errors.js';
-import { defineSpecial } from '../core/registry.js';
+import { defineSpecial, defineStage } from '../core/registry.js';
+import { rewriteLocals } from './assign/locals.js';
+import { prePassProgram } from './assign/prepass.js';
 
-const LEAF = 'L012-assign';
-const stub = () => notImplemented(LEAF);
-
-defineSpecial('assign', stub);
-
-// rewriteLocals(program): the `locals` stage: each declared local renamed apart, source names kept for messages.
-export function rewriteLocals() {
-  return notImplemented(LEAF);
+/**
+ * evalAssign(ctx, args, env): the right side's values matched against the left side, each
+ * match continuing the body with the left side's variables bound. A left side that is a
+ * plain variable always matches.
+ */
+function evalAssign(ctx, args, env) {
+  const values = ctx.evalTerm(args[1], env);
+  const out = [];
+  for (const value of values) {
+    for (const next of ctx.matchVar(args[0], value, env)) {
+      out.push(...ctx.continueBody(next));
+    }
+  }
+  return out;
 }
+
+defineSpecial('assign', evalAssign);
+
+rewriteLocals.beforeModules = prePassProgram;
+defineStage('locals', rewriteLocals);
