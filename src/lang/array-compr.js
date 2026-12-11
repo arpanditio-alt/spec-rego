@@ -1,11 +1,15 @@
-// L026-array-compr: Array comprehensions `[t | body]`. Its row is in DESIGN.md "Leaves". The seed's stub: everything
-// it registers throws this leaf's not-implemented RegoError; the leaf's pull request replaces it whole.
+// L026-array-compr: Array comprehensions `[t | body]`. The parser hands over the first element with `|` read;
+// the body is parsed to `]`, and the node evaluates in core/compr.js.
 
-import { notImplemented } from '../core/errors.js';
+import { assertComprTerm, comprBody, evalArrayCompr } from '../core/compr.js';
 import { defineNode, defineSyntax } from '../core/registry.js';
+import { parseBodyImpl } from '../parser/body.js';
 
-const LEAF = 'L026-array-compr';
-const stub = () => notImplemented(LEAF);
+function parseArrayCompr(p, first, tok) {
+  assertComprTerm(p, tok, first);
+  const body = comprBody(p, ']', parseBodyImpl);
+  return { kind: 'ArrayCompr', text: p.text(tok), term: first, body };
+}
 
-defineSyntax('comprehension', 'array', stub);
-defineNode('ArrayCompr', stub);
+defineSyntax('comprehension', 'array', parseArrayCompr);
+defineNode('ArrayCompr', evalArrayCompr);

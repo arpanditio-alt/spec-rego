@@ -30,7 +30,7 @@ export const INFIX = Object.freeze(
     [
       [10, ['in']],
       [20, ['==', '!=', '<', '<=', '>', '>=']],
-      [30, ['|']],
+      // '|' is the comprehension separator here; set union (L049) re-adds it as an infix when it lands.
       [40, ['&']],
       [50, ['+', '-']],
       [60, ['*', '/', '%']],
