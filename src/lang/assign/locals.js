@@ -120,13 +120,21 @@ function declarePattern(pattern, scope, memo, checked) {
   }
 }
 
-/** Registers a pattern's variables as generated in `scope` (some-in binds by matching). */
+/** Declares a pattern's variables in `scope` (some-in binds by matching, shadowing outer names). */
 function generatePattern(pattern, scope) {
   if (pattern === null || pattern === undefined) return;
   switch (pattern.kind) {
-    case 'Var':
-      walkVar(pattern, scope, 'full');
+    case 'Var': {
+      const source = preRenamedSource(pattern.name);
+      if (source !== null) {
+        scope.decls.set(source, pattern.name);
+        return;
+      }
+      if (!isWildcard(pattern.name) && !isRootDocument(pattern.name)) {
+        pattern.name = scope.declareGenerated(pattern.name);
+      }
       return;
+    }
     case 'ArrayTerm':
     case 'SetTerm':
       for (const item of pattern.items) generatePattern(item, scope);

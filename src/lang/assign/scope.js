@@ -82,6 +82,14 @@ export class Scope {
     }
   }
 
+  /** Declares a `some ... in` variable: it binds by matching in this scope, shadowing any
+   * enclosing declaration of the same name (same-scope redeclaration is the prechecks' refusal). */
+  declareGenerated(name) {
+    const internal = this.visible(name) === undefined ? name : freshName(name);
+    this.decls.set(name, internal);
+    return internal;
+  }
+
   /** Resolves a reference to `name`, generating it in this scope when it is new. */
   reference(name, markUsed) {
     const internal = this.visible(name);

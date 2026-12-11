@@ -15,6 +15,14 @@ const err = (query, opts = {}) => {
   return null;
 };
 const withModule = (body, query, opts = {}) => rego({ modules: [`package test\n\n${body}\n`], query, ...opts });
+const errModule = (body, query, opts = {}) => {
+  try {
+    withModule(body, query, opts);
+  } catch (e) {
+    return `${e.code}: ${e.message}`;
+  }
+  return null;
+};
 
 test('assign declares a local in queries and bodies', () => {
   assert.equal(one('x := 1'), 1);
@@ -62,4 +70,22 @@ test('some and every declarations are checked as OPA checks them', () => {
   assert.equal(err('every y in [1] { some y; y == 1 }'), 'rego_compile_error: var y declared above');
   assert.deepEqual(bound('some x; x = 1'), [{ x: 1 }]);
   assert.deepEqual(bound('some x; every y in [1] { x := 2; x == y + 1 }; x = 1'), [{ x: 1 }]);
+});
+
+test('redeclaration refusals follow the first declaration kind', () => {
+  assert.equal(err('x := 1; x := 2'), 'rego_compile_error: var x assigned above');
+  assert.equal(err('some x; some x'), 'rego_compile_error: var x declared above');
+  assert.equal(err('some x; x := 1'), 'rego_compile_error: var x declared above');
+  assert.equal(err('x := 1; some x'), 'rego_compile_error: var x assigned above');
+  assert.equal(err('some x in [1]; x := 2'), 'rego_compile_error: var x declared above');
+  assert.equal(err('x := 1; some x in [2]'), 'rego_compile_error: var x assigned above');
+  assert.equal(err('some x in [1]; some x in [2]'), 'rego_compile_error: var x declared above');
+  assert.equal(err('some x; some y; some y'), 'rego_compile_error: var y declared above');
+  assert.deepEqual(bound('x := 1; every v in [2] { some x in [3]; x == v + 1 }; x == 1'), [{ x: 1 }]);
+});
+
+test('shadowing a rule argument at body scope is arg redeclared', () => {
+  assert.equal(errModule('f(x) := y if { x := 1; y := x }', 'data.test.f(5) = z'), 'rego_compile_error: arg x redeclared');
+  assert.equal(errModule('f(x) := y if { some x in [1]; y := x }', 'data.test.f(5) = z'), 'rego_compile_error: arg x redeclared');
+  assert.equal(JSON.parse(withModule('f(x) := y if { every x in [1] { x == 1 }; y := x }', 'data.test.f(5) = z'))[0].bindings.z, 5);
 });

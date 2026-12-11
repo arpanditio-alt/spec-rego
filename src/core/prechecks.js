@@ -2,7 +2,7 @@
 // rules, shadowed names, the safety wordings the staged safety stage gets differently,
 // declaration order, and recursion. core/prepare.js runs them before its transforms.
 
-import { CODES, regoError } from './errors.js';
+import { CODES, compileErrors, regoError } from './errors.js';
 import { refPathText } from './text.js';
 import { checkPatternSafety } from './pattern-safety.js';
 import {
@@ -11,31 +11,47 @@ import {
   termVarsUsed, walkBody, walkLiteral, walkRuleTerms,
 } from './walk.js';
 
+/** OPA's redeclaration refusal for `v` over a first declaration of `kind` in this scope. */
+function redeclaredError(v, kind) {
+  if (kind === 'arg') return { code: CODES.compile, message: `arg ${v} redeclared` };
+  if (kind === 'assign') return { code: CODES.compile, message: `var ${v} assigned above` };
+  return { code: CODES.compile, message: `var ${v} declared above` };
+}
+
 function declSome(state, lit) {
   for (const v of lit.vars.map((x) => x.name ?? x)) {
-    if (state.used.has(v)) throw regoError(CODES.compile, `var ${v} referenced above`);
+    const first = state.firstKind.get(v);
+    if (first !== undefined) state.errors.push(redeclaredError(v, first));
+    else if (state.used.has(v)) state.errors.push({ code: CODES.compile, message: `var ${v} referenced above` });
+    else {
+      state.firstKind.set(v, 'declared');
+      state.ownSome.add(v);
+    }
     state.declared.add(v);
     state.someDeclared.add(v);
-    state.ownSome.add(v);
   }
 }
 
 function declSomeIn(state, lit) {
   const vars = [...(lit.key ? patternVarNames(lit.key) : []), ...patternVarNames(lit.value)];
   for (const v of vars) {
-    if (state.used.has(v) && !state.someDeclared.has(v)) {
-      throw regoError(CODES.compile, `var ${v} referenced above`);
-    }
+    const first = state.firstKind.get(v);
+    if (first !== undefined) state.errors.push(redeclaredError(v, first));
+    else if (state.used.has(v)) state.errors.push({ code: CODES.compile, message: `var ${v} referenced above` });
+    else state.firstKind.set(v, 'declared');
     state.declared.add(v);
+    state.someDeclared.add(v);
   }
 }
 
 function declAssign(state, lit) {
   const rhsUses = new Set(termVarsUsed(lit.term.args[1]));
   for (const v of patternVarNames(lit.term.args[0])) {
-    if (state.someDeclared.has(v)) throw regoError(CODES.compile, `var ${v} declared above`);
-    if (state.assigned.has(v)) throw regoError(CODES.compile, `var ${v} assigned above`);
-    if (state.used.has(v) || rhsUses.has(v)) throw regoError(CODES.compile, `var ${v} referenced above`);
+    const first = state.firstKind.get(v);
+    if (first !== undefined) state.errors.push(redeclaredError(v, first));
+    else if (state.used.has(v) || rhsUses.has(v)) {
+      state.errors.push({ code: CODES.compile, message: `var ${v} referenced above` });
+    } else state.firstKind.set(v, 'assign');
     state.declared.add(v);
     state.assigned.add(v);
   }
@@ -65,20 +81,27 @@ function declEvery(state, lit, checkBody) {
   checkBody(lit.body, {
     declared: new Set([...state.declared, ...vars]),
     used: new Set(),
-    someDeclared: new Set(),
+    someDeclared: new Set(vars),
+    firstKind: new Map(vars.map((v) => [v, 'declared'])),
+    errors: state.errors,
+    unused: state.unused,
   });
   for (const v of vars) {
     if (!innerUsed.has(v) && !isWildcard(v) && v !== '_') {
-      throw regoError(CODES.compile, `declared var ${v} unused`);
+      state.unused.push({ code: CODES.compile, message: `declared var ${v} unused` });
     }
     state.declared.add(v);
   }
 }
 
 /** OPA's declaration-order refusals: a variable bound by `:=`, `some`, `some ... in` or `every`
- * must not be referenced above its declaration, an assign must not redeclare a `some` variable,
- * and a `some`/`every` variable must be used. */
+ * must not be referenced above its declaration, a redeclaration in the same scope is refused by
+ * the first declaration's kind (`arg X redeclared`, `var X assigned above`, `var X declared
+ * above`), and a `some`/`every` variable must be used. Redeclaration refusals are collected in
+ * body order and stand in place of the unused refusals, as OPA reports them. */
 export function checkDeclarationOrder(program) {
+  const errors = [];
+  const unused = [];
   const checkBody = (body, above) => {
     const state = {
       declared: new Set(above.declared),
@@ -86,6 +109,9 @@ export function checkDeclarationOrder(program) {
       ownSome: new Set(),
       assigned: new Set(),
       used: new Set(above.used),
+      firstKind: new Map(above.firstKind ?? []),
+      errors,
+      unused,
     };
     const bodyUsed = new Set(bodyVarsAll(body));
     for (const lit of body) {
@@ -100,16 +126,23 @@ export function checkDeclarationOrder(program) {
       for (const u of literalUses(lit)) state.used.add(u);
     }
     for (const v of state.ownSome) {
-      if (!bodyUsed.has(v)) throw regoError(CODES.compile, `declared var ${v} unused`);
+      if (!bodyUsed.has(v)) unused.push({ code: CODES.compile, message: `declared var ${v} unused` });
     }
   };
   eachRule(program, (rule) => {
     for (let r = rule; r; r = r.else) {
       const argVars = new Set((r.args ?? []).flatMap((a) => patternVarNames(a)));
-      checkBody(r.body, { declared: argVars, used: new Set(), someDeclared: argVars });
+      checkBody(r.body, {
+        declared: argVars,
+        used: new Set(),
+        someDeclared: argVars,
+        firstKind: new Map([...argVars].map((v) => [v, 'arg'])),
+      });
     }
   });
-  checkBody(program.query, { declared: new Set(), used: new Set(), someDeclared: new Set() });
+  checkBody(program.query, { declared: new Set(), used: new Set(), someDeclared: new Set(), firstKind: new Map() });
+  if (errors.length > 0) throw compileErrors(errors);
+  if (unused.length > 0) throw compileErrors(unused);
 }
 
 /** OPA's conflicting-rules refusal, with the rule path itself (never a `[key]` suffix). */
