@@ -1,16 +1,14 @@
 // The evaluator's calling convention (DESIGN.md "Evaluation"), the one place it lives:
-//
-//   evaluate(term, env)          the values `term` takes under `env`: an iterable of [value, env] pairs, produced
-//                                lazily, each env binding whatever unbound variables the term bound to give it (a ref
-//                                with an unbound variable, `data.users[i]`, yields once per key). Undefined is no pair.
-//   match(term, value, env)      the envs under which `term` equals the known `value`: a variable binds, a pattern
+//   evaluate(term, env)          the [value, env] pairs of `term` under `env`, lazily: each env binds whatever
+//                                unbound variables the term bound (a ref `data.users[i]` yields once per key)
+//   match(term, value, env)      the envs under which `term` equals `value`: a variable binds, a pattern
 //                                destructures, anything else is evaluated and compared
 //   evalLiteral(literal, env)    the envs under which a body literal holds (each `with` and `not` applied first)
 //   evalBody(body, env)          the envs under which every literal holds, left to right (a conjunction)
 //
-// A term's or a literal's evaluator is the registry's `node` entry for its kind; an evaluator is normally a generator,
-// and a consumer may stop early, so never rely on running to the end. An error OPA reports is a thrown RegoError.
-// Collection terms are evaluated here, in the core, as the values they build are core values.
+// A term's or a literal's evaluator is the registry's `node` entry for its kind; an evaluator is normally a
+// generator, and a consumer may stop early, so never rely on running to the end. An error OPA reports is a
+// thrown RegoError. Collection terms are evaluated here, in the core, as their values are core values.
 
 import { CODES, InternalError, RegoError } from './errors.js';
 import { num } from './number.js';
@@ -18,6 +16,7 @@ import { matchOf, nodeOf } from './registry.js';
 import { ruleRefPairs } from './ruleref.js';
 import { matchSetPattern, unifyTerms2 } from './unify.js';
 import { refNeedsWalk, refWalkPairs } from './refwalk.js';
+import { COMPARE_OPS, evalCompare, evalFunctionCall, evalSubset, evalWalk } from './fncall.js';
 import { arrayOf, equal, isArray, isObject, isSet, keyOf, objectOf, setOf } from './value.js';
 
 function evaluatorOf(kind) {
@@ -52,13 +51,9 @@ function* evalEntries(entries, env, index, acc) {
 function* evalCollection(term, env) {
   if (term.kind === 'ObjectTerm') {
     for (const [pairs, e] of evalEntries(term.entries, env, 0, [])) yield [objectOf(pairs), e];
-  } else if (term.kind === 'SetTerm') {
-    for (const [vals, e] of evalItems(term.items, env, 0, [])) {
-      if (vals.some((v) => isArray(v) || isObject(v) || isSet(v))) continue;
-      yield [setOf(vals), e];
-    }
   } else {
-    for (const [vals, e] of evalItems(term.items, env, 0, [])) yield [arrayOf(vals), e];
+    const build = term.kind === 'SetTerm' ? setOf : arrayOf;
+    for (const [vals, e] of evalItems(term.items, env, 0, [])) yield [build(vals), e];
   }
 }
 
@@ -68,16 +63,31 @@ const COLLECTIONS = new Set(['ArrayTerm', 'ObjectTerm', 'SetTerm']);
 export function evaluate(term, env) {
   if (COLLECTIONS.has(term.kind)) return evalCollection(term, env);
   if (term.kind === 'Ref') {
-    const pairs = ruleRefPairs(term, env, evaluate);
+    const pairs = ruleRefPairs(term, env, evaluate, evalBody);
     if (pairs !== null) return pairs;
     if (refNeedsWalk(term, env)) return refWalkPairs(term, env, evaluate);
   }
-  if (term.kind === 'Call' && term.target?.kind === 'builtin' && term.target.name === 'eq') {
+  if (term.kind === 'Call') {
+    const pairs = coreCallPairs(term, env);
+    if (pairs !== null) return pairs;
+  }
+  return evaluatorOf(term.kind)(term, env);
+}
+
+/** The pairs of a call the core answers itself, or null to leave it to the registered evaluator. */
+function coreCallPairs(term, env) {
+  const target = term.target;
+  if (target?.kind === 'function') return evalFunctionCall(term, env, evaluate, match, evalBody);
+  if (target?.kind !== 'builtin') return null;
+  if (target.name === 'eq') {
     return (function* eqPairs() {
       for (const e of unifyTerms2(term.args[0], term.args[1], env, evaluate, match)) yield [true, e];
     })();
   }
-  return evaluatorOf(term.kind)(term, env);
+  if (COMPARE_OPS[target.name] !== undefined) return evalCompare(term, target.name, env, evaluate, match);
+  if (target.name === 'walk') return evalWalk(term, env, evaluate, match);
+  if (target.name === 'object.subset') return evalSubset(term, env, evaluate, match);
+  return null;
 }
 
 function* matchItems(items, values, env, index) {
@@ -181,8 +191,6 @@ function* evalEvery(literal, env) {
 }
 
 function* evalNot(literal, env) {
-  if (literal.kind === 'Expr' && (literal.term?.kind === 'Call'
-    || (literal.term?.kind === 'Scalar' && literal.term.value === false))) return;
   const inner = { ...literal, negated: false };
   const it = evalLiteral(inner, env)[Symbol.iterator]();
   const any = !it.next().done;
@@ -246,11 +254,7 @@ export function evalLiteral(literal, env) {
     (literal.term.target.name === 'eq' || literal.term.target.name === 'assign');
   if (eqAssign) return evalEqAssign(literal, env);
   if (literal.kind === 'And') return evalBody([...literal.left, ...literal.right], env);
-  if (literal.kind === 'Or') {
-    return (function* () {
-      yield* evalBody(literal.left, env);
-    })();
-  }
+  if (literal.kind === 'Or') return evalBody(literal.left, env);
   return evaluatorOf(literal.kind)(literal, env);
 }
 
@@ -259,10 +263,7 @@ function isBuiltinEvalError(err) {
   return err instanceof RegoError && (err.code === CODES.evalType || err.code === CODES.evalBuiltin);
 }
 
-/**
- * The pairs of `pairs`, with a builtin evaluation error set aside as undefined when the context
- * is not strict (DESIGN.md "Errors"): the error is recorded and the pairs end there.
- */
+/** The pairs of `pairs`, a builtin evaluation error set aside as undefined when not strict. */
 export function* builtinGuarded(pairs, ctx) {
   try {
     yield* pairs;

@@ -1,15 +1,15 @@
-// Refs into set and object rule sets (L009-partial-set, L010-partial-object), read by evaluate()
-// in core/eval.js. The evaluation core's rule dispatch (src/eval) computes a set rule set narrowly
-// (its first rule only) and an object rule set without its key conflict, so this module answers a
-// `data` ref reaching a set or object rule set (or an extent holding one) through the registry's
-// rule entries instead, honoring documents `with` replaced. A ref it does not answer returns
-// null and the ordinary Ref evaluator runs.
+// Refs into set, object and complete rule sets, read by evaluate() in core/eval.js. The rule
+// dispatch (src/eval) computes a set rule set narrowly (its first rule only) and refuses complete
+// rule sets with ground multi-segment heads, so this module answers a `data` ref reaching such a
+// rule set (or an extent holding one) through the registry's entries and the core fallbacks in
+// rulevalue.js, honoring documents `with` replaced. A ref it does not answer returns null.
 
 import { Env } from './env.js';
 import { CODES, regoError } from './errors.js';
 import { isInteger, num, toBigInt } from './number.js';
 import { replacedAt, safePairs, treeVarBranches } from './refwalk.js';
 import { ruleOf } from './registry.js';
+import { completeValue, objectValue, objectValueAtKey } from './rulevalue.js';
 import { refPathText } from './text.js';
 import { isArray, isNumber, isObject, isSet, isString, keyOf, objectOf } from './value.js';
 
@@ -21,9 +21,11 @@ function writtenKey(v) {
   return isNumber(v) ? `n:${v.text}` : keyOf(v);
 }
 
-/** Whether a rule set of `kind` is answered here: set and object, when their entries are implemented. */
+/** Whether a rule set of `kind` is answered here: set through its entry, complete and object
+ * through the core fallbacks below (multi-segment ground heads and `=` composite values included). */
 function handled(kind) {
-  const entry = kind === 'set' || kind === 'object' ? ruleOf(kind) : null;
+  if (kind === 'complete' || kind === 'object') return true;
+  const entry = kind === 'set' ? ruleOf(kind) : null;
   return entry !== null && typeof entry === 'object' && typeof entry.value === 'function';
 }
 
@@ -65,15 +67,24 @@ function guarded(rs, ctx, tag, cacheKey, compute) {
   }
 }
 
-/** The whole value of rule set `rs` through its registry entry, cached on the context. */
-function ruleValue(rs, ctx) {
-  return guarded(rs, ctx, 'value', rs, () => ruleOf(rs.kind).value(rs, ctx));
+/** The whole value of rule set `rs`: its registry entry when implemented, else the core fallback. */
+function ruleValue(rs, ctx, evaluate, evalBody) {
+  return guarded(rs, ctx, 'value', rs, () => {
+    const entry = ruleOf(rs.kind);
+    if (entry !== null && typeof entry === 'object' && typeof entry.value === 'function') return entry.value(rs, ctx);
+    if (rs.kind === 'complete') return completeValue(rs, ctx, evaluate, evalBody);
+    return objectValue(rs, ctx, evaluate, evalBody);
+  });
 }
 
-/** The value of object rule set `rs` at ground `key` through its registry lookup, cached. */
-function objectLookup(rs, key, ctx) {
+/** The value of object rule set `rs` at ground `key`, cached. */
+function objectLookup(rs, key, ctx, evaluate, evalBody) {
   const tag = `lookup:${keyOf(key)}`;
-  return guarded(rs, ctx, tag, `${refPathText(rs.path)}|${tag}`, () => ruleOf('object').lookup(rs, key, ctx));
+  return guarded(rs, ctx, tag, `${refPathText(rs.path)}|${tag}`, () => {
+    const entry = ruleOf('object');
+    const hasLookup = entry !== null && typeof entry === 'object' && typeof entry.lookup === 'function';
+    return hasLookup ? entry.lookup(rs, key, ctx) : objectValueAtKey(rs, key, ctx, evaluate, evalBody);
+  });
 }
 
 /** Whether a number key is an array index at all: integer value, no exponent in its text. */
@@ -180,80 +191,81 @@ function mergeValues(base, ext) {
 }
 
 /** The [key, document] pairs of `node`'s children that have a document. */
-function childPairs(node, base, ctx, evaluate, prefix) {
+function childPairs(node, base, ctx, evaluate, prefix, evalBody) {
   const pairs = [];
   for (const child of node.children.values()) {
     const baseChild = base === undefined ? undefined : baseStep(base, child.key);
-    const v = childDoc(child, baseChild, ctx, evaluate, [...prefix, child.key]);
+    const v = childDoc(child, baseChild, ctx, evaluate, [...prefix, child.key], evalBody);
     if (v !== undefined) pairs.push([child.key, v]);
   }
   return pairs;
 }
 
 /** The whole document of object rule set node `node`: its pairs over the base document. */
-function objectDoc(node, base, ctx, evaluate, prefix) {
-  let value = ruleValue(node.rules, ctx);
-  if (node.children.size > 0) value = mergeValues(value, objectOf(childPairs(node, base, ctx, evaluate, prefix)));
+function objectDoc(node, base, ctx, evaluate, prefix, evalBody) {
+  let value = ruleValue(node.rules, ctx, evaluate, evalBody);
+  if (node.children.size > 0) value = mergeValues(value, objectOf(childPairs(node, base, ctx, evaluate, prefix, evalBody)));
   return base === undefined ? value : mergeValues(base, value);
 }
 
 /** The document tree node `child` contributes to its parent's extent. */
-function childDoc(child, baseChild, ctx, evaluate, prefix) {
-  if (replacedAt(ctx, prefix)) return baseChild;
+function childDoc(child, baseChild, ctx, evaluate, prefix, evalBody) {
+  if (child.rules?.kind === 'function' || replacedAt(ctx, prefix)) return child.rules?.kind === 'function' ? undefined : baseChild;
   if (child.rules?.kind === 'object' && handled('object')) {
-    return objectDoc(child, baseChild, ctx, evaluate, prefix);
+    return objectDoc(child, baseChild, ctx, evaluate, prefix, evalBody);
   }
-  if (handled(child.rules?.kind)) return ruleValue(child.rules, ctx);
-  if (child.rules === null) return extentDoc(child, baseChild, ctx, evaluate, prefix);
+  if (handled(child.rules?.kind)) return ruleValue(child.rules, ctx, evaluate, evalBody);
+  if (child.rules === null) return extentDoc(child, baseChild, ctx, evaluate, prefix, evalBody);
   return firstValue(evaluate(synthRef(prefix), Env.of(ctx)));
 }
 
 /** The extent of a rule-tree node with no rules of its own, base document merged under it. */
-function extentDoc(node, base, ctx, evaluate, prefix) {
-  const ext = objectOf(childPairs(node, base, ctx, evaluate, prefix));
+function extentDoc(node, base, ctx, evaluate, prefix, evalBody) {
+  const ext = objectOf(childPairs(node, base, ctx, evaluate, prefix, evalBody));
   return base === undefined ? ext : mergeValues(base, ext);
 }
 
 /** The pairs of walking `path` from `idx` through object rule set node `node` over base `base`. */
-function* walkObject(node, base, path, idx, env, evaluate, prefix) {
+function* walkObject(node, base, path, idx, env, evaluate, prefix, evalBody) {
   const seg = idx < path.length ? path[idx] : null;
   if (seg !== null && !(seg.kind === 'Var' && !env.isBound(seg.name))) {
     for (const [k, e] of safePairs(evaluate(seg, env), env.ctx)) {
-      const hit = objectLookup(node.rules, k, e.ctx);
+      const hit = objectLookup(node.rules, k, e.ctx, evaluate, evalBody);
       if (hit !== undefined) yield* walkValue(hit, path, idx + 1, e, valueStep, evaluate);
       else {
         const baseChild = base === undefined ? undefined : baseStep(base, k);
-        yield* walk(node.children.get(writtenKey(k)), baseChild, path, idx + 1, e, evaluate, [...prefix, k]);
+        yield* walk(node.children.get(writtenKey(k)), baseChild, path, idx + 1, e, evaluate, [...prefix, k], evalBody);
       }
     }
     return;
   }
-  yield* walkValue(objectDoc(node, base, env.ctx, evaluate, prefix), path, idx, env, valueStep, evaluate);
+  yield* walkValue(objectDoc(node, base, env.ctx, evaluate, prefix, evalBody), path, idx, env, valueStep, evaluate);
 }
 
 /** The pairs of walking `path` from `idx` through tree `node` over base document `base`. */
-function* walk(node, base, path, idx, env, evaluate, prefix) {
+function* walk(node, base, path, idx, env, evaluate, prefix, evalBody) {
   if (replacedAt(env.ctx, prefix)) {
     yield* walkValue(base, path, idx, env, replacedStep, evaluate);
     return;
   }
   if (node !== undefined && handled(node.rules?.kind)) {
-    if (node.rules.kind === 'object') yield* walkObject(node, base, path, idx, env, evaluate, prefix);
-    else yield* walkValue(ruleValue(node.rules, env.ctx), path, idx, env, valueStep, evaluate);
+    if (node.rules.kind === 'object') yield* walkObject(node, base, path, idx, env, evaluate, prefix, evalBody);
+    else yield* walkValue(ruleValue(node.rules, env.ctx, evaluate, evalBody), path, idx, env, valueStep, evaluate);
     return;
   }
   if (node === undefined) return yield* walkValue(base, path, idx, env, baseStep, evaluate);
+  if (node.rules?.kind === 'function') return;
   if (node.rules !== null) {
     const v = firstValue(evaluate(synthRef(prefix), env));
     if (v !== undefined) yield* walkValue(v, path, idx, env, valueStep, evaluate);
     return;
   }
-  if (idx === path.length) return yield [extentDoc(node, base, env.ctx, evaluate, prefix), env];
+  if (idx === path.length) return yield [extentDoc(node, base, env.ctx, evaluate, prefix, evalBody), env];
   const seg = path[idx];
   if (seg.kind === 'Var' && !env.isBound(seg.name)) {
     for (const b of treeVarBranches(node, base, baseStep)) {
       const e = env.bind(seg.name, b.key);
-      if (b.child !== null) yield* walk(b.child, b.baseChild, path, idx + 1, e, evaluate, [...prefix, b.key]);
+      if (b.child !== null) yield* walk(b.child, b.baseChild, path, idx + 1, e, evaluate, [...prefix, b.key], evalBody);
       else yield* walkValue(b.baseChild, path, idx + 1, e, baseStep, evaluate);
     }
     return;
@@ -261,7 +273,7 @@ function* walk(node, base, path, idx, env, evaluate, prefix) {
   for (const [k, e] of safePairs(evaluate(seg, env), env.ctx)) {
     const child = node.children.get(writtenKey(k));
     const baseChild = base === undefined ? undefined : baseStep(base, k);
-    yield* walk(child, baseChild, path, idx + 1, e, evaluate, [...prefix, k]);
+    yield* walk(child, baseChild, path, idx + 1, e, evaluate, [...prefix, k], evalBody);
   }
 }
 
@@ -282,7 +294,7 @@ function applicable(term, env) {
 
 /** The [value, env] pairs of a `data` ref this module answers, or null to leave it to the
  * ordinary Ref evaluator. `evaluate` is core/eval.js's, passed in to keep the import one-way. */
-export function ruleRefPairs(term, env, evaluate) {
+export function ruleRefPairs(term, env, evaluate, evalBody) {
   if (!applicable(term, env)) return null;
-  return walk(env.ctx.program.tree, env.ctx.data, term.path, 0, env, evaluate, []);
+  return walk(env.ctx.program.tree, env.ctx.data, term.path, 0, env, evaluate, [], evalBody);
 }
