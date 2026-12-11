@@ -1,18 +1,20 @@
 // Refs into set and object rule sets (L009-partial-set, L010-partial-object), read by evaluate()
 // in core/eval.js. The evaluation core's rule dispatch (src/eval) computes a set rule set narrowly
 // (its first rule only) and an object rule set without its key conflict, so this module answers a
-// `data` ref whose ground prefix reaches a set or object rule set (or a package extent holding
-// one) through the registry's rule entries instead. An object rule set answers a ground next
-// segment through its lookup, falling back to deeper rules and the base document on a miss. A ref
-// it does not answer returns null and the ordinary Ref evaluator runs: refs whose first
-// non-ground segment is an unbound variable over the rule tree stay with it (L019).
+// `data` ref reaching a set or object rule set (or an extent holding one) through the registry's
+// rule entries instead, honoring documents `with` replaced. A ref it does not answer returns
+// null and the ordinary Ref evaluator runs.
 
 import { Env } from './env.js';
-import { CODES, RegoError, regoError } from './errors.js';
+import { CODES, regoError } from './errors.js';
 import { isInteger, num, toBigInt } from './number.js';
+import { replacedAt, safePairs, treeVarBranches } from './refwalk.js';
 import { ruleOf } from './registry.js';
 import { refPathText } from './text.js';
 import { isArray, isNumber, isObject, isSet, isString, keyOf, objectOf } from './value.js';
+
+/** One step into a replaced document: sets answer by membership, the rest as the store reads. */
+const replacedStep = (val, key) => (isSet(val) ? valueStep(val, key) : baseStep(val, key));
 
 /** The tree child map key for a segment value: numbers by exact text, others by canonical key. */
 function writtenKey(v) {
@@ -126,17 +128,6 @@ function varBranches(val, seg, env) {
   return [[val, env.bind(seg.name, val)]];
 }
 
-/** The pairs of `pairs`, a builtin evaluation error set aside as undefined when not strict. */
-function* safePairs(pairs, ctx) {
-  try {
-    yield* pairs;
-  } catch (err) {
-    const builtin = err instanceof RegoError && (err.code === CODES.evalType || err.code === CODES.evalBuiltin);
-    if (ctx.strict || !builtin) throw err;
-    ctx.builtinErrors.push(err);
-  }
-}
-
 /** The [next value, env] branches a ground segment takes into `val` under `step`. */
 function* groundBranches(val, seg, env, step, evaluate) {
   for (const [k, e] of safePairs(evaluate(seg, env), env.ctx)) {
@@ -199,10 +190,7 @@ function childPairs(node, base, ctx, evaluate, prefix) {
   return pairs;
 }
 
-/**
- * The whole document of object rule set node `node`: its pairs, overridden by the documents of
- * the rules below it, with the base document merged under both.
- */
+/** The whole document of object rule set node `node`: its pairs over the base document. */
 function objectDoc(node, base, ctx, evaluate, prefix) {
   let value = ruleValue(node.rules, ctx);
   if (node.children.size > 0) value = mergeValues(value, objectOf(childPairs(node, base, ctx, evaluate, prefix)));
@@ -211,6 +199,7 @@ function objectDoc(node, base, ctx, evaluate, prefix) {
 
 /** The document tree node `child` contributes to its parent's extent. */
 function childDoc(child, baseChild, ctx, evaluate, prefix) {
+  if (replacedAt(ctx, prefix)) return baseChild;
   if (child.rules?.kind === 'object' && handled('object')) {
     return objectDoc(child, baseChild, ctx, evaluate, prefix);
   }
@@ -244,25 +233,32 @@ function* walkObject(node, base, path, idx, env, evaluate, prefix) {
 
 /** The pairs of walking `path` from `idx` through tree `node` over base document `base`. */
 function* walk(node, base, path, idx, env, evaluate, prefix) {
+  if (replacedAt(env.ctx, prefix)) {
+    yield* walkValue(base, path, idx, env, replacedStep, evaluate);
+    return;
+  }
   if (node !== undefined && handled(node.rules?.kind)) {
     if (node.rules.kind === 'object') yield* walkObject(node, base, path, idx, env, evaluate, prefix);
     else yield* walkValue(ruleValue(node.rules, env.ctx), path, idx, env, valueStep, evaluate);
     return;
   }
-  if (node === undefined) {
-    yield* walkValue(base, path, idx, env, baseStep, evaluate);
-    return;
-  }
+  if (node === undefined) return yield* walkValue(base, path, idx, env, baseStep, evaluate);
   if (node.rules !== null) {
     const v = firstValue(evaluate(synthRef(prefix), env));
     if (v !== undefined) yield* walkValue(v, path, idx, env, valueStep, evaluate);
     return;
   }
-  if (idx === path.length) {
-    yield [extentDoc(node, base, env.ctx, evaluate, prefix), env];
+  if (idx === path.length) return yield [extentDoc(node, base, env.ctx, evaluate, prefix), env];
+  const seg = path[idx];
+  if (seg.kind === 'Var' && !env.isBound(seg.name)) {
+    for (const b of treeVarBranches(node, base, baseStep)) {
+      const e = env.bind(seg.name, b.key);
+      if (b.child !== null) yield* walk(b.child, b.baseChild, path, idx + 1, e, evaluate, [...prefix, b.key]);
+      else yield* walkValue(b.baseChild, path, idx + 1, e, baseStep, evaluate);
+    }
     return;
   }
-  for (const [k, e] of safePairs(evaluate(path[idx], env), env.ctx)) {
+  for (const [k, e] of safePairs(evaluate(seg, env), env.ctx)) {
     const child = node.children.get(writtenKey(k));
     const baseChild = base === undefined ? undefined : baseStep(base, k);
     yield* walk(child, baseChild, path, idx + 1, e, evaluate, [...prefix, k]);
@@ -278,19 +274,14 @@ function applicable(term, env) {
   while (i < term.path.length && term.path[i].kind === 'Scalar') {
     node = node.children.get(writtenKey(term.path[i].value));
     if (node === undefined) return false;
-    if (node.rules !== null) return handled(node.rules.kind);
+    if (node.rules !== null) return handled(node.rules.kind) || (node.rules.kind !== 'object' && i < term.path.length - 1);
     i += 1;
   }
-  if (!subtreeHasHandled(node)) return false;
-  if (i === term.path.length) return true;
-  const seg = term.path[i];
-  return !(seg.kind === 'Var' && !env.isBound(seg.name));
+  return subtreeHasHandled(node);
 }
 
-/**
- * The [value, env] pairs of a `data` ref this module answers, or null to leave the ref to the
- * ordinary Ref evaluator. `evaluate` is core/eval.js's, passed in to keep the import one-way.
- */
+/** The [value, env] pairs of a `data` ref this module answers, or null to leave it to the
+ * ordinary Ref evaluator. `evaluate` is core/eval.js's, passed in to keep the import one-way. */
 export function ruleRefPairs(term, env, evaluate) {
   if (!applicable(term, env)) return null;
   return walk(env.ctx.program.tree, env.ctx.data, term.path, 0, env, evaluate, []);

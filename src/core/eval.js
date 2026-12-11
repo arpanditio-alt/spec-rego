@@ -16,7 +16,9 @@ import { CODES, InternalError, RegoError } from './errors.js';
 import { num } from './number.js';
 import { matchOf, nodeOf } from './registry.js';
 import { ruleRefPairs } from './ruleref.js';
-import { arrayOf, equal, isArray, isObject, isSet, objectOf, setOf } from './value.js';
+import { matchSetPattern, unifyTerms2 } from './unify.js';
+import { refNeedsWalk, refWalkPairs } from './refwalk.js';
+import { arrayOf, equal, isArray, isObject, isSet, keyOf, objectOf, setOf } from './value.js';
 
 function evaluatorOf(kind) {
   const run = nodeOf(kind);
@@ -68,6 +70,12 @@ export function evaluate(term, env) {
   if (term.kind === 'Ref') {
     const pairs = ruleRefPairs(term, env, evaluate);
     if (pairs !== null) return pairs;
+    if (refNeedsWalk(term, env)) return refWalkPairs(term, env, evaluate);
+  }
+  if (term.kind === 'Call' && term.target?.kind === 'builtin' && term.target.name === 'eq') {
+    return (function* eqPairs() {
+      for (const e of unifyTerms2(term.args[0], term.args[1], env, evaluate, match)) yield [true, e];
+    })();
   }
   return evaluatorOf(term.kind)(term, env);
 }
@@ -82,16 +90,21 @@ function* matchItems(items, values, env, index) {
   }
 }
 
-function* matchObject(term, value, env, index) {
+function* matchObject(term, value, env, index, used = new Set()) {
   if (index === term.entries.length) {
     yield env;
     return;
   }
   const [keyTerm, valTerm] = term.entries[index];
-  for (const [k, e1] of evaluate(keyTerm, env)) {
-    const v = value.get(k);
-    if (v === undefined) continue;
-    for (const e2 of match(valTerm, v, e1)) yield* matchObject(term, value, e2, index + 1);
+  const branches =
+    keyTerm.kind === 'Var' && !env.isBound(keyTerm.name)
+      ? value.entries().map(([k, v]) => [k, v, env.bind(keyTerm.name, k)])
+      : [...evaluate(keyTerm, env)].map(([k, e1]) => [k, value.get(k), e1]);
+  for (const [k, v, e1] of branches) {
+    if (v === undefined || used.has(keyOf(k))) continue;
+    used.add(keyOf(k));
+    for (const e2 of match(valTerm, v, e1)) yield* matchObject(term, value, e2, index + 1, used);
+    used.delete(keyOf(k));
   }
 }
 
@@ -107,6 +120,10 @@ export function* match(term, value, env) {
     if (isObject(value) && value.size === term.entries.length) {
       yield* matchObject(term, value, env, 0);
     }
+    return;
+  }
+  if (term.kind === 'SetTerm') {
+    yield* matchSetPattern(term, value, env, match);
     return;
   }
   const m = matchOf(term.kind);
@@ -164,8 +181,8 @@ function* evalEvery(literal, env) {
 }
 
 function* evalNot(literal, env) {
-  if (literal.kind === 'Expr' && literal.term?.kind === 'Call'
-    && literal.term.target?.kind === 'function') return;
+  if (literal.kind === 'Expr' && (literal.term?.kind === 'Call'
+    || (literal.term?.kind === 'Scalar' && literal.term.value === false))) return;
   const inner = { ...literal, negated: false };
   const it = evalLiteral(inner, env)[Symbol.iterator]();
   const any = !it.next().done;
@@ -183,7 +200,7 @@ function setAtPath(doc, path, value) {
 }
 
 function* evalWith(literal, env) {
-  const mods = literal.with.slice(0, 1);
+  const mods = literal.with;
   function* apply(index, ctx, e) {
     if (index === mods.length) {
       const inner = { ...literal, with: [] };
@@ -196,12 +213,25 @@ function* evalWith(literal, env) {
       if (path.includes(undefined)) continue;
       let next;
       if (target.head.name === 'input') next = ctx.derive({ input: setAtPath(ctx.input, path, v) });
-      else if (target.head.name === 'data') next = ctx.derive({ data: setAtPath(ctx.data, path, v) });
-      else continue;
+      else if (target.head.name === 'data') {
+        const dataPaths = [...(ctx.overrides?.dataPaths ?? []), path];
+        next = ctx.derive({ data: setAtPath(ctx.data, path, v), overrides: { dataPaths } });
+      } else continue;
       yield* apply(index + 1, next, e2);
     }
   }
   yield* apply(0, env.ctx, env);
+}
+
+/** The envs of an `=` or `:=` Expr literal under the two-sided unify (core/unify.js). */
+function* evalEqAssign(literal, env) {
+  const { args } = literal.term;
+  const { name } = literal.term.target;
+  if (name === 'eq') {
+    yield* unifyTerms2(args[0], args[1], env, evaluate, match);
+    return;
+  }
+  for (const [val, e] of evaluate(args[1], env)) yield* match(args[0], val, e);
 }
 
 /** The envs under which the body literal `literal` holds. */
@@ -211,6 +241,10 @@ export function evalLiteral(literal, env) {
   if (literal.kind === 'Some') return [env];
   if (literal.kind === 'SomeIn') return evalSomeIn(literal, env);
   if (literal.kind === 'Every') return evalEvery(literal, env);
+  const eqAssign =
+    literal.kind === 'Expr' && literal.term?.kind === 'Call' && literal.term.target?.kind === 'builtin' &&
+    (literal.term.target.name === 'eq' || literal.term.target.name === 'assign');
+  if (eqAssign) return evalEqAssign(literal, env);
   if (literal.kind === 'And') return evalBody([...literal.left, ...literal.right], env);
   if (literal.kind === 'Or') {
     return (function* () {
