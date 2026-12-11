@@ -106,19 +106,19 @@ function callFunctionValues(ruleSet, vals, ctx, evaluate, evalBody, match) {
  * set of its elements), arrays test an exact prefix. */
 function subsetOf(superVal, sub) {
   if (isObject(sub)) {
-    if (!isObject(superVal)) return undefined;
+    if (!isObject(superVal)) return false;
     return sub.entries().every(([k, v]) => superVal.get(k) !== undefined && subsetOf(superVal.get(k), v) === true);
   }
   if (isSet(sub)) {
     if (isSet(superVal)) return sub.values().every((el) => superVal.has(el));
     if (isArray(superVal)) return sub.values().every((el) => superVal.some((x) => equal(x, el)));
-    return undefined;
+    return false;
   }
   if (isArray(sub)) {
-    if (!isArray(superVal)) return undefined;
+    if (!isArray(superVal)) return false;
     return sub.length <= superVal.length && sub.every((el, i) => equal(superVal[i], el));
   }
-  return undefined;
+  return equal(superVal, sub);
 }
 
 /** An `object.subset(super, sub)` call's pairs, the output-argument form binding the boolean. */

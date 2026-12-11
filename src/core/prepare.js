@@ -7,13 +7,16 @@
 
 import { CODES, regoError } from './errors.js';
 import { num } from './number.js';
+import { checkConflicts, checkDeclarationOrder, checkRecursion, checkSafetyLike, checkShadow } from './prechecks.js';
+import { defineSyntax } from './registry.js';
 import { isEqCall, reorderBody } from './reorder.js';
 import { refPathText } from './text.js';
-import { isNumber, keyOf } from './value.js';
+import { checkTypes } from './typecheck.js';
+import { ruleNodePath, segKeyOf } from './walk.js';
 
-function segKeyOf(v) {
-  return isNumber(v) ? `n:${v.text}` : keyOf(v);
-}
+// OPA parses `contains` in term position as a variable (the keyword is contextual: a rule head's
+// `contains` and the `contains(` builtin call are the parser core's own cases, tried first).
+defineSyntax('term', 'contains', (p, tok) => ({ kind: 'Var', name: 'contains', text: tok.text }));
 
 function builtinRef(name) {
   return { kind: 'Ref', text: name, head: { kind: 'Var', name, text: name }, path: [] };
@@ -44,16 +47,6 @@ function decomposeEq(a, b, like) {
     }
   }
   return [eqLiteral(a, b, like)];
-}
-
-/** The rule-tree path of `rule` in package `pkg`: package, head name, ground head segments. */
-function ruleNodePath(pkg, rule) {
-  const path = [...pkg, rule.ref.head.name];
-  for (const seg of rule.ref.path) {
-    if (seg.kind !== 'Scalar') break;
-    path.push(seg.value);
-  }
-  return path;
 }
 
 /** OPA's head-form refusals the parser lets through: a function head carrying a key is a parse
@@ -132,6 +125,12 @@ function assignLiteral(name, term, like) {
 /** `program` with every module and the query prepared in place. */
 export function prepareProgram(program) {
   checkRuleHeads(program);
+  checkShadow(program);
+  checkConflicts(program);
+  checkSafetyLike(program);
+  checkDeclarationOrder(program);
+  checkRecursion(program);
+  checkTypes(program);
   // Rule-tree paths, for the ref-segment rewrite: every node path and every rule path.
   const nodePaths = new Set();
   const rulePaths = new Set();

@@ -59,18 +59,23 @@ export function completeValue(rs, ctx, evaluate, evalBody) {
   return undefined;
 }
 
-/** An object rule set's value at ground `key`: the first value any rule produces for it. */
+/** An object rule set's value at ground `key`: the value its rules produce for it; two different
+ * values for one key are OPA's object key conflict. */
 export function objectValueAtKey(rs, key, ctx, evaluate, evalBody) {
+  let found;
   for (const rule of rs.rules) {
     for (const env of evalBody(rule.body, Env.of(ctx))) {
       for (const [k, e2] of evaluate(rule.key, env)) {
         if (!equal(k, key)) continue;
-        if (rule.value === null) return true;
-        for (const [v] of evaluate(rule.value, e2)) return v;
+        const values = rule.value === null ? [true] : [...evaluate(rule.value, e2)].map(([v]) => v);
+        for (const v of values) {
+          if (found === undefined) found = v;
+          else if (!equal(found, v)) throw regoError(CODES.evalConflict, 'object keys must be unique');
+        }
       }
     }
   }
-  return undefined;
+  return found;
 }
 
 /** An object rule set's pairs: each key its rules produce, at its first value (the key-conflict

@@ -14,9 +14,10 @@ import { CODES, InternalError, RegoError } from './errors.js';
 import { num } from './number.js';
 import { matchOf, nodeOf } from './registry.js';
 import { ruleRefPairs } from './ruleref.js';
-import { matchSetPattern, unifyTerms2 } from './unify.js';
+import { unifyTerms2 } from './unify.js';
 import { refNeedsWalk, refWalkPairs } from './refwalk.js';
 import { COMPARE_OPS, evalCompare, evalFunctionCall, evalSubset, evalWalk } from './fncall.js';
+import { evalAgg, evalSetOp, isAggOp, isSetOp } from './setops.js';
 import { arrayOf, equal, isArray, isObject, isSet, keyOf, objectOf, setOf } from './value.js';
 
 function evaluatorOf(kind) {
@@ -85,6 +86,8 @@ function coreCallPairs(term, env) {
     })();
   }
   if (COMPARE_OPS[target.name] !== undefined) return evalCompare(term, target.name, env, evaluate, match);
+  if (isSetOp(target.name)) return evalSetOp(term, target.name, env, evaluate, match);
+  if (isAggOp(target.name)) return evalAgg(term, target.name, env, evaluate, match);
   if (target.name === 'walk') return evalWalk(term, env, evaluate, match);
   if (target.name === 'object.subset') return evalSubset(term, env, evaluate, match);
   return null;
@@ -133,7 +136,8 @@ export function* match(term, value, env) {
     return;
   }
   if (term.kind === 'SetTerm') {
-    yield* matchSetPattern(term, value, env, match);
+    // A set pattern binds nothing in OPA: it is evaluated as a value and compared.
+    for (const [v, e] of evaluate(term, env)) if (equal(v, value)) yield e;
     return;
   }
   const m = matchOf(term.kind);
@@ -155,7 +159,6 @@ function* evalSomeIn(literal, env) {
   for (const [domain, e] of evaluate(literal.domain, env)) {
     const pairs = domainPairs(domain);
     if (pairs === null) continue;
-    if (literal.key && isObject(domain)) continue;
     for (const [k, v] of pairs) {
       const keyEnvs = literal.key ? match(literal.key, k, e) : [e];
       for (const e1 of keyEnvs) yield* match(literal.value, v, e1);
@@ -167,7 +170,6 @@ function* evalEvery(literal, env) {
   for (const [domain, e] of evaluate(literal.domain, env)) {
     const pairs = domainPairs(domain);
     if (pairs === null) continue;
-    if (literal.key && isObject(domain)) continue;
     let holds = true;
     for (const [k, v] of pairs) {
       let pairHolds = false;

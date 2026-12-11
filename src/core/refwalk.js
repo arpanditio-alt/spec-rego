@@ -5,8 +5,8 @@
 // unbound variable segment branches over the container's keys.
 
 import { CODES, RegoError } from './errors.js';
-import { num, toBigInt } from './number.js';
-import { isArray, isNumber, isObject, isSet, keyOf } from './value.js';
+import { isInteger, num, toBigInt } from './number.js';
+import { isArray, isNumber, isObject, isSet, isString, keyOf } from './value.js';
 
 /** Whether `with` replaced the document at key path `prefix` in `ctx`. */
 export function replacedAt(ctx, prefix) {
@@ -109,5 +109,102 @@ export function treeVarBranches(node, base, baseStep) {
 export function* refWalkPairs(term, env, evaluate) {
   for (const [v, e] of headPairs(term, env, evaluate)) {
     yield* walkRef(v, term.path, 0, e, evaluate);
+  }
+}
+
+function indexable(key) {
+  return isNumber(key) && isInteger(key) && !/[eE]/.test(key.text);
+}
+
+/** One step into a program value (ast.Value Get): a set answers the key it was asked by. */
+export function valueStep(val, key) {
+  if (isSet(val)) return val.has(key) ? key : undefined;
+  if (isObject(val)) return val.get(key);
+  if (!isArray(val) || !indexable(key)) return undefined;
+  const i = toBigInt(key);
+  return i !== null && i >= 0n && i < BigInt(val.length) ? val[Number(i)] : undefined;
+}
+
+/** The array index a base-document key names, or null: a number, or its numeric text form. */
+function baseArrayIndex(key) {
+  if (isNumber(key)) return indexable(key) ? toBigInt(key) : null;
+  if (!isString(key)) return null;
+  let text = key;
+  let negative = false;
+  if (text.startsWith('+') || text.startsWith('-')) {
+    negative = text[0] === '-';
+    text = text.slice(1);
+  }
+  const dot = text.indexOf('.');
+  const whole = dot === -1 ? text : text.slice(0, dot);
+  const frac = dot === -1 ? '' : text.slice(dot + 1);
+  if (!/^0*$/.test(frac)) return null;
+  if (whole === '') return frac.length > 0 ? 0n : null;
+  if (!/^[0-9]+$/.test(whole)) return null;
+  return negative ? -BigInt(whole) : BigInt(whole);
+}
+
+/** One step into the base document (the store's path read): a number finds its text's key. */
+export function baseStep(val, key) {
+  if (isObject(val)) {
+    if (isString(key)) return val.get(key);
+    return isNumber(key) ? val.get(key.text) : undefined;
+  }
+  if (!isArray(val)) return undefined;
+  const i = baseArrayIndex(key);
+  return i === null || i < 0n || i >= BigInt(val.length) ? undefined : val[Number(i)];
+}
+
+/** The [next value, env] branches an unbound variable segment takes over `val`. */
+function varBranches(val, seg, env) {
+  if (isArray(val)) return val.map((v, i) => [v, env.bind(seg.name, num(i))]);
+  if (isObject(val)) return val.entries().map(([k, v]) => [v, env.bind(seg.name, k)]);
+  if (isSet(val)) return val.values().map((v) => [v, env.bind(seg.name, v)]);
+  return [[val, env.bind(seg.name, val)]];
+}
+
+/** The [next value, env] branches a ground segment takes into `val` under `step`. */
+function* groundBranches(val, seg, env, step, evaluate) {
+  for (const [k, e] of safePairs(evaluate(seg, env), env.ctx)) {
+    const next = step(val, k);
+    if (next !== undefined) yield [next, e];
+  }
+}
+
+/** The pairs of walking `path` from `idx` into `val` with `step`. */
+export function* walkValue(val, path, idx, env, step, evaluate) {
+  if (val === undefined) return;
+  if (idx === path.length) {
+    yield [val, env];
+    return;
+  }
+  const seg = path[idx];
+  const branches =
+    seg.kind === 'Var' && !env.isBound(seg.name)
+      ? varBranches(val, seg, env)
+      : groundBranches(val, seg, env, step, evaluate);
+  for (const [next, e] of branches) yield* walkValue(next, path, idx + 1, e, step, evaluate);
+}
+
+/** One step into a replaced document: sets answer by membership, the rest as the store reads. */
+export const replacedStep = (val, key) => (isSet(val) ? valueStep(val, key) : baseStep(val, key));
+
+export function* walkBase(base, path, idx, env, prefix, evaluate) {
+  if (base === undefined) return;
+  if (idx === path.length) {
+    yield [base, env];
+    return;
+  }
+  const seg = path[idx];
+  const step = replacedAt(env.ctx, prefix) ? replacedStep : baseStep;
+  if (seg.kind === 'Var' && !env.isBound(seg.name)) {
+    for (const [next, e] of varBranches(base, seg, env)) {
+      yield* walkBase(next, path, idx + 1, e, [...prefix, e.lookup(seg.name)], evaluate);
+    }
+    return;
+  }
+  for (const [k, e] of safePairs(evaluate(seg, env), env.ctx)) {
+    const next = step(base, k);
+    if (next !== undefined) yield* walkBase(next, path, idx + 1, e, [...prefix, k], evaluate);
   }
 }

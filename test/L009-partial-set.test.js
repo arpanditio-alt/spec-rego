@@ -51,7 +51,12 @@ test('the walk continues into composite elements', () => {
 
 test('a variable segment over a scalar element binds the scalar', () => {
   const m = ['package test\np contains [7]'];
-  assert.deepEqual(bound(m, 'data.test.p[i][j][x] = y'), [{ i: [7], j: 0, x: 7, y: 7 }]);
+  assert.deepEqual(bound(m, 'data.test.p[i][j] = y'), [{ i: [7], j: 0, y: 7 }]);
+  // OPA refuses a further segment into the number the walk reaches.
+  assert.throws(
+    () => rego({ modules: m, query: 'data.test.p[i][j][x] = y' }),
+    (e) => e.code === 'rego_type_error' && e.message === 'undefined ref: data.test.p[i][j][x]',
+  );
 });
 
 test('set rule sets read each other and complete rules read them', () => {

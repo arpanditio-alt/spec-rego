@@ -6,15 +6,11 @@
 
 import { Env } from './env.js';
 import { CODES, regoError } from './errors.js';
-import { isInteger, num, toBigInt } from './number.js';
-import { replacedAt, safePairs, treeVarBranches } from './refwalk.js';
+import { baseStep, replacedAt, replacedStep, safePairs, treeVarBranches, valueStep, walkBase, walkValue } from './refwalk.js';
 import { ruleOf } from './registry.js';
 import { completeValue, objectValue, objectValueAtKey } from './rulevalue.js';
 import { refPathText } from './text.js';
-import { isArray, isNumber, isObject, isSet, isString, keyOf, objectOf } from './value.js';
-
-/** One step into a replaced document: sets answer by membership, the rest as the store reads. */
-const replacedStep = (val, key) => (isSet(val) ? valueStep(val, key) : baseStep(val, key));
+import { isNumber, isObject, keyOf, objectOf } from './value.js';
 
 /** The tree child map key for a segment value: numbers by exact text, others by canonical key. */
 function writtenKey(v) {
@@ -88,79 +84,6 @@ function objectLookup(rs, key, ctx, evaluate, evalBody) {
 }
 
 /** Whether a number key is an array index at all: integer value, no exponent in its text. */
-function indexable(key) {
-  return isNumber(key) && isInteger(key) && !/[eE]/.test(key.text);
-}
-
-/** One step into a program value (ast.Value Get): a set answers the key it was asked by. */
-function valueStep(val, key) {
-  if (isSet(val)) return val.has(key) ? key : undefined;
-  if (isObject(val)) return val.get(key);
-  if (!isArray(val) || !indexable(key)) return undefined;
-  const i = toBigInt(key);
-  return i !== null && i >= 0n && i < BigInt(val.length) ? val[Number(i)] : undefined;
-}
-
-/** The array index a base-document key names, or null: a number, or its numeric text form. */
-function baseArrayIndex(key) {
-  if (isNumber(key)) return indexable(key) ? toBigInt(key) : null;
-  if (!isString(key)) return null;
-  let text = key;
-  let negative = false;
-  if (text.startsWith('+') || text.startsWith('-')) {
-    negative = text[0] === '-';
-    text = text.slice(1);
-  }
-  const dot = text.indexOf('.');
-  const whole = dot === -1 ? text : text.slice(0, dot);
-  const frac = dot === -1 ? '' : text.slice(dot + 1);
-  if (!/^0*$/.test(frac)) return null;
-  if (whole === '') return frac.length > 0 ? 0n : null;
-  if (!/^[0-9]+$/.test(whole)) return null;
-  return negative ? -BigInt(whole) : BigInt(whole);
-}
-
-/** One step into the base document (the store's path read): a number finds its text's key. */
-function baseStep(val, key) {
-  if (isObject(val)) {
-    if (isString(key)) return val.get(key);
-    return isNumber(key) ? val.get(key.text) : undefined;
-  }
-  if (!isArray(val)) return undefined;
-  const i = baseArrayIndex(key);
-  return i === null || i < 0n || i >= BigInt(val.length) ? undefined : val[Number(i)];
-}
-
-/** The [next value, env] branches an unbound variable segment takes over `val`. */
-function varBranches(val, seg, env) {
-  if (isArray(val)) return val.map((v, i) => [v, env.bind(seg.name, num(i))]);
-  if (isObject(val)) return val.entries().map(([k, v]) => [v, env.bind(seg.name, k)]);
-  if (isSet(val)) return val.values().map((v) => [v, env.bind(seg.name, v)]);
-  return [[val, env.bind(seg.name, val)]];
-}
-
-/** The [next value, env] branches a ground segment takes into `val` under `step`. */
-function* groundBranches(val, seg, env, step, evaluate) {
-  for (const [k, e] of safePairs(evaluate(seg, env), env.ctx)) {
-    const next = step(val, k);
-    if (next !== undefined) yield [next, e];
-  }
-}
-
-/** The pairs of walking `path` from `idx` into `val` with `step`. */
-function* walkValue(val, path, idx, env, step, evaluate) {
-  if (val === undefined) return;
-  if (idx === path.length) {
-    yield [val, env];
-    return;
-  }
-  const seg = path[idx];
-  const branches =
-    seg.kind === 'Var' && !env.isBound(seg.name)
-      ? varBranches(val, seg, env)
-      : groundBranches(val, seg, env, step, evaluate);
-  for (const [next, e] of branches) yield* walkValue(next, path, idx + 1, e, step, evaluate);
-}
 
 /** The first value `pairs` yields, or undefined. */
 function firstValue(pairs) {
@@ -242,6 +165,9 @@ function* walkObject(node, base, path, idx, env, evaluate, prefix, evalBody) {
   yield* walkValue(objectDoc(node, base, env.ctx, evaluate, prefix, evalBody), path, idx, env, valueStep, evaluate);
 }
 
+/** The pairs of walking `path` from `idx` into base document `base` below tree prefix `prefix`:
+ * steps at or below a `with`-replaced path read the replaced document (sets by membership). */
+
 /** The pairs of walking `path` from `idx` through tree `node` over base document `base`. */
 function* walk(node, base, path, idx, env, evaluate, prefix, evalBody) {
   if (replacedAt(env.ctx, prefix)) {
@@ -253,7 +179,7 @@ function* walk(node, base, path, idx, env, evaluate, prefix, evalBody) {
     else yield* walkValue(ruleValue(node.rules, env.ctx, evaluate, evalBody), path, idx, env, valueStep, evaluate);
     return;
   }
-  if (node === undefined) return yield* walkValue(base, path, idx, env, baseStep, evaluate);
+  if (node === undefined) return yield* walkBase(base, path, idx, env, prefix, evaluate);
   if (node.rules?.kind === 'function') return;
   if (node.rules !== null) {
     const v = firstValue(evaluate(synthRef(prefix), env));
@@ -277,10 +203,17 @@ function* walk(node, base, path, idx, env, evaluate, prefix, evalBody) {
   }
 }
 
-/** Whether this module answers `term`: a data ref whose ground prefix reaches a handled rule set. */
+/** Whether this module answers `term`: a data ref whose ground prefix reaches a handled rule set,
+ * or whose ground prefix `with` replaced (a replaced set document answers by membership). */
 function applicable(term, env) {
   if (term.viaRuleRef === true) return false;
   if (term.head.kind !== 'Var' || term.head.name !== 'data' || env.isBound('data')) return false;
+  const ground = [];
+  for (const seg of term.path) {
+    if (seg.kind !== 'Scalar') break;
+    ground.push(seg.value);
+  }
+  if (replacedAt(env.ctx, ground)) return true;
   let node = env.ctx.program.tree;
   let i = 0;
   while (i < term.path.length && term.path[i].kind === 'Scalar') {
