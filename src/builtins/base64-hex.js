@@ -194,8 +194,10 @@ defineBuiltin('base64.encode', { fn: (args, bctx) => encode64(stringBytes(string
 defineBuiltin('base64.decode', { fn: (args, bctx) => bytesString(decode64(bctx.name, stringArg(bctx.name, args), STD_ALPHABET)) });
 defineBuiltin('base64.is_valid', {
   fn: (args, bctx) => {
+    // OPA's is_valid answers false for a non-string operand rather than failing on its type.
+    if (typeof args[0] !== 'string') return false;
     try {
-      decode64(bctx.name, stringArg(bctx.name, args), STD_ALPHABET);
+      decode64(bctx.name, args[0], STD_ALPHABET);
       return true;
     } catch (e) {
       if (e.code === 'eval_builtin_error') return false;
@@ -210,3 +212,5 @@ defineBuiltin('hex.encode', {
   fn: (args, bctx) => stringBytes(stringArg(bctx.name, args)).map((b) => HEX_DIGITS[b >> 4] + HEX_DIGITS[b & 15]).join(''),
 });
 defineBuiltin('hex.decode', { fn: (args, bctx) => bytesString(decodeHex(bctx.name, stringArg(bctx.name, args))) });
+
+import './base64-hex/types.js';

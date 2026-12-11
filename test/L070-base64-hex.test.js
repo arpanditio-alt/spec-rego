@@ -148,3 +148,56 @@ test('the output argument form binds the result', () => {
   assert.deepEqual(bound('base64.encode("a", x)'), [{ x: 'YQ==' }]);
   assert.deepEqual(bound('hex.decode("61", x)'), [{ x: 'a' }]);
 });
+
+test('base64.is_valid answers false for a non-string operand', () => {
+  assert.equal(one('x := base64.is_valid(input.x)', { input: '{"x":42}' }), false);
+  assert.equal(one('x := base64.is_valid(input.x)', { input: '{"x":null}' }), false);
+  assert.equal(one('x := base64.is_valid(input.x)', { input: '{"x":[1]}' }), false);
+  assert.equal(one('x := base64.is_valid(input.x)', { input: '{"x":"YQ=="}' }), true);
+});
+
+test('a composite argument is a compile-time type error', () => {
+  for (const q of [
+    'x := base64.encode([1])',
+    'x := base64.decode({"a": 1})',
+    'x := hex.encode({1, 2})',
+    'x := base64url.decode(["YQ=="])',
+  ]) {
+    assert.match(strictErr(q) ?? '', /^rego_type_error: (base64|base64url|hex)\.(encode|decode): invalid argument\(s\)$/);
+  }
+});
+
+test('a variable bound to a known kind is a compile-time type error', () => {
+  assert.equal(strictErr('y := 3; x := base64.encode(y)'),
+    'rego_type_error: base64.encode: invalid argument(s)');
+  assert.equal(strictErr('y = [1]; x := hex.decode(y)'),
+    'rego_type_error: hex.decode: invalid argument(s)');
+  assert.equal(strictErr('some y in [1, 2]; x := base64.is_valid(y)'),
+    'rego_type_error: base64.is_valid: invalid argument(s)');
+  assert.equal(one('y := "a"; x := base64.encode(y)'), 'YQ==');
+});
+
+test('an output argument of the wrong kind is a compile-time type error', () => {
+  assert.equal(strictErr('base64.encode("a", [x])'),
+    'rego_type_error: base64.encode: invalid argument(s)');
+  assert.equal(strictErr('base64.encode("a", 1)'),
+    'rego_type_error: base64.encode: invalid argument(s)');
+  assert.equal(strictErr('base64.is_valid("YQ==", "x")'),
+    'rego_type_error: base64.is_valid: invalid argument(s)');
+  assert.deepEqual(bound('base64.encode("a", "YQ==")'), [{}]);
+});
+
+test('a data ref of a complete rule of known kind is a compile-time type error', () => {
+  const modules = ['package test\np := 3\nq := "a"'];
+  assert.equal(
+    (() => {
+      try {
+        rego({ modules, query: 'x := base64.encode(data.test.p)' });
+      } catch (e) {
+        return `${e.code}: ${e.message}`;
+      }
+      return null;
+    })(),
+    'rego_type_error: base64.encode: invalid argument(s)');
+  assert.equal(rows('x := base64.encode(data.test.q)', { modules })[0].bindings.x, 'YQ==');
+});

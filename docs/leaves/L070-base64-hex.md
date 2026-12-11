@@ -17,7 +17,14 @@ of strings.
   `=` when another character stands there), and an unfinished final quantum reports the
   position where that quantum began. Errors are `illegal base64 data at input byte N` as
   `eval_builtin_error`, undefined when not strict.
-- `base64.is_valid` answers the same decode as a boolean.
+- `base64.is_valid` answers the same decode as a boolean, and false for a non-string operand
+  (OPA answers rather than failing on the operand's type).
+- `src/builtins/base64-hex/types.js` registers the `types` compile stage for these eight
+  builtins only: a call whose argument's kind is known on its face to miss the declaration — a
+  composite literal, a comprehension, a variable an earlier literal bound to a known kind, a
+  data ref of a complete rule of known kind, or an output argument whose known kind is not the
+  result kind — is refused as `rego_type_error: <name>: invalid argument(s)`, as OPA's type
+  checker refuses it. The general type checker remains L035's leaf.
 - `base64url.decode` is OPA's padding rule: a text ending in `=` decodes as it stands;
   otherwise a length of 1 mod 4 is refused as `illegal base64url string: <text>` and a short
   tail is padded before the URL alphabet decodes it.
