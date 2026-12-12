@@ -31,3 +31,8 @@ of strings.
 - Hex follows Go's `encoding/hex`: either case reads, an invalid byte is named in Go's `%#U`
   form (`U+0067 'g'` when printable, else `U+0001`), and an odd length with a valid last digit
   is `encoding/hex: odd length hex string`.
+
+Re-verified 2026-12-12 against campaign main `cee8630` (L007/L008/L011/L013/L014 landed):
+all 19 public L070 examples pass (baseline 0), full public-pool Delta is exactly
+`[L070-base64-hex]` with 0 regressions, leaf tests 17/17, and the campaign gate is clean
+(ESLint 0, dependency-cruiser 0, duplication 0%).
